@@ -21,6 +21,7 @@ use crate::config::{ProviderConfig, ProviderMeta, REQUEST_TIMEOUT_SECS};
 
 use super::client::{
     map_transport_error, max_tokens_for, parse_segments, summarise_usage, truncate,
+    FieldPolicy, OptionalField,
 };
 use super::prompts;
 use super::provider::TranslateProvider;
@@ -32,11 +33,25 @@ const ANTHROPIC_VERSION: &str = "2023-06-01";
 /// Required by the contract. Generous enough for a screenful of translated segments.
 const MAX_TOKENS: u32 = 8192;
 
+/// Lowest `max_tokens` sent on this contract. Reasoning blocks count against
+/// `max_tokens` here, and current Claude models think by default, so the input-scaled
+/// budget (as little as 256 for a short phrase) could be spent before any answer text.
+/// It is a ceiling, not a reservation, so the headroom costs nothing when unused.
+const MIN_TOKENS: u32 = 2048;
+
+/// Anthropic's own API. Only there is `output_config.effort` known to be understood;
+/// compatibility gateways (MiniMax and the like) are not sent it.
+const ANTHROPIC_HOST: &str = "api.anthropic.com";
+
 pub struct AnthropicProvider {
     http: reqwest::Client,
     cfg: ProviderConfig,
     label: &'static str,
     supports_image: bool,
+    /// Current Claude models (Haiku 5.5, Sonnet 5.5, Opus 5.5, ...) answer a non-default
+    /// `temperature` with HTTP 400 while MiniMax still honours it, and older Claude
+    /// models refuse `effort`; this learns per provider which of those to leave out.
+    fields: FieldPolicy,
 }
 
 impl AnthropicProvider {
@@ -52,6 +67,7 @@ impl AnthropicProvider {
             cfg,
             label: meta.label,
             supports_image: meta.supports_image,
+            fields: FieldPolicy::default(),
         })
     }
 
@@ -140,19 +156,64 @@ impl AnthropicProvider {
     ) -> Result<(String, Option<String>), ProviderError> {
         self.preflight()?;
 
+        let budget = max_tokens.max(MIN_TOKENS);
+        let raw = self.send(&content, budget).await?;
+        if budget < MAX_TOKENS && ran_out_while_thinking(&raw) {
+            // The model reasoned through the whole budget; give it the full one once.
+            return extract_text(&self.send(&content, MAX_TOKENS).await?);
+        }
+        extract_text(&raw)
+    }
+
+    async fn send(&self, content: &Value, max_tokens: u32) -> Result<String, ProviderError> {
         let body = json!({
             "model": self.cfg.model,
             // Required by this contract, unlike the OpenAI one.
             "max_tokens": max_tokens,
-            "temperature": prompts::TEMPERATURE,
             // A real top-level field here, not a fake first message.
             "system": prompts::SYSTEM_PROMPT,
             "messages": [{ "role": "user", "content": content }],
         });
 
-        let raw = self.post(body).await?;
-        extract_text(&raw)
+        let mut optional = vec![OptionalField {
+            name: "temperature",
+            value: json!(prompts::TEMPERATURE),
+            rejected_when: &["temperature"],
+        }];
+        if self.endpoint_host() == ANTHROPIC_HOST {
+            // Translation needs little deliberation, and current models think by
+            // default (Haiku 5.5 and Opus 5.5 at `medium`), which is pure latency here.
+            optional.push(OptionalField {
+                name: "output_config",
+                value: json!({ "effort": "low" }),
+                rejected_when: &["output_config", "effort"],
+            });
+        }
+
+        self.fields.send(body, optional, |b| self.post(b)).await
     }
+}
+
+/// A reply cut off by `max_tokens` before it produced any answer text.
+fn ran_out_while_thinking(body: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<Value>(body) else {
+        return false;
+    };
+    if value.get("stop_reason").and_then(Value::as_str) != Some("max_tokens") {
+        return false;
+    }
+    let has_text = value
+        .get("content")
+        .and_then(Value::as_array)
+        .is_some_and(|blocks| {
+            blocks.iter().any(|b| {
+                b.get("type").and_then(Value::as_str) == Some("text")
+                    && b.get("text")
+                        .and_then(Value::as_str)
+                        .is_some_and(|t| !t.trim().is_empty())
+            })
+        });
+    !has_text
 }
 
 #[async_trait]
@@ -352,6 +413,24 @@ mod tests {
         let body = r#"{"content":[{"type":"thinking","thinking":"..."}],"stop_reason":"max_tokens"}"#;
         let err = extract_text(body).unwrap_err();
         assert!(matches!(err, ProviderError::Unparseable(ref m) if m.contains("max_tokens")));
+    }
+
+    #[test]
+    fn spots_a_budget_spent_on_reasoning() {
+        let cut = r#"{"content":[{"type":"thinking","thinking":"..."}],"stop_reason":"max_tokens"}"#;
+        assert!(ran_out_while_thinking(cut));
+
+        let answered = r#"{"content":[{"type":"text","text":"{}"}],"stop_reason":"max_tokens"}"#;
+        assert!(!ran_out_while_thinking(answered));
+
+        let done = r#"{"content":[{"type":"thinking","thinking":"..."}],"stop_reason":"end_turn"}"#;
+        assert!(!ran_out_while_thinking(done));
+    }
+
+    #[test]
+    fn sends_effort_only_to_anthropic_itself() {
+        assert_eq!(provider("https://api.anthropic.com").endpoint_host(), ANTHROPIC_HOST);
+        assert_ne!(provider("https://api.minimax.io/anthropic").endpoint_host(), ANTHROPIC_HOST);
     }
 
     #[test]

@@ -25,6 +25,7 @@ pub struct MiniMaxProvider {
     cfg: ProviderConfig,
     label: &'static str,
     supports_image: bool,
+    fields: FieldPolicy,
 }
 
 impl MiniMaxProvider {
@@ -40,6 +41,7 @@ impl MiniMaxProvider {
             cfg,
             label: meta.label,
             supports_image: meta.supports_image,
+            fields: FieldPolicy::default(),
         })
     }
 
@@ -120,20 +122,31 @@ impl MiniMaxProvider {
 
         let body = json!({
             "model": self.cfg.model,
-            "temperature": prompts::TEMPERATURE,
             // Bounded so a model that starts rambling cannot stall the popup for the
             // full request timeout.
             "max_tokens": max_tokens,
-            // Honoured where supported; the prompts also demand JSON and the parser
-            // has a brace-matching fallback, so it is safe when it is ignored.
-            "response_format": { "type": "json_object" },
             "messages": [
                 { "role": "system", "content": prompts::SYSTEM_PROMPT },
                 { "role": "user", "content": content },
             ],
         });
 
-        let raw = self.post(body).await?;
+        let optional = vec![
+            OptionalField {
+                name: "temperature",
+                value: json!(prompts::TEMPERATURE),
+                rejected_when: &["temperature"],
+            },
+            // Honoured where supported; the prompts also demand JSON and the parser
+            // has a brace-matching fallback, so it is safe when it is refused.
+            OptionalField {
+                name: "response_format",
+                value: json!({ "type": "json_object" }),
+                rejected_when: &["response_format", "json_object"],
+            },
+        ];
+
+        let raw = self.fields.send(body, optional, |b| self.post(b)).await?;
         extract_message_content(&raw)
     }
 }
@@ -202,7 +215,8 @@ impl TranslateProvider for MiniMaxProvider {
         let body = json!({
             "model": self.cfg.model,
             "max_tokens": 1,
-            "temperature": 0,
+            // No sampling fields: a 1-token ping does not need them, and models that
+            // refuse `temperature` would otherwise fail the connection test.
             "messages": [{ "role": "user", "content": "ping" }],
         });
 
@@ -234,6 +248,83 @@ pub(super) fn truncate(text: &str, max: usize) -> String {
     }
     let head: String = trimmed.chars().take(max).collect();
     format!("{head}…")
+}
+
+/// A request field the app would like to send but can live without.
+pub(super) struct OptionalField {
+    pub name: &'static str,
+    pub value: Value,
+    /// Words that, in a 400/422 body, mean the endpoint refused this field.
+    pub rejected_when: &'static [&'static str],
+}
+
+/// Tracks which optional fields an endpoint has refused, so they are dropped once and
+/// not sent again for the life of the provider.
+///
+/// Endpoints disagree about what they accept: current Claude models refuse any
+/// `temperature` other than the default ("`temperature` is deprecated for this model"),
+/// OpenAI's reasoning models do the same, older Claude models refuse `effort`, and some
+/// OpenAI-compatible servers refuse `response_format`. A model list would go stale, so
+/// the endpoint's own 400 is the source of truth: drop the field it names and resend.
+#[derive(Default)]
+pub(super) struct FieldPolicy {
+    dropped: std::sync::Mutex<Vec<&'static str>>,
+}
+
+impl FieldPolicy {
+    fn is_dropped(&self, name: &str) -> bool {
+        self.dropped
+            .lock()
+            .map(|d| d.contains(&name))
+            .unwrap_or(false)
+    }
+
+    /// POSTs `body` plus whichever of `fields` the endpoint has not refused, removing a
+    /// refused field and resending until the endpoint accepts or fails for another
+    /// reason. Each field can be dropped at most once, so this is bounded.
+    pub async fn send<F, Fut>(
+        &self,
+        mut body: Value,
+        fields: Vec<OptionalField>,
+        post: F,
+    ) -> Result<String, ProviderError>
+    where
+        F: Fn(Value) -> Fut,
+        Fut: std::future::Future<Output = Result<String, ProviderError>>,
+    {
+        let mut live: Vec<OptionalField> =
+            fields.into_iter().filter(|f| !self.is_dropped(f.name)).collect();
+        for field in &live {
+            body[field.name] = field.value.clone();
+        }
+
+        loop {
+            let err = match post(body.clone()).await {
+                Ok(raw) => return Ok(raw),
+                Err(err) => err,
+            };
+            let Some(index) = live.iter().position(|f| refuses(&err, f)) else {
+                return Err(err);
+            };
+            let field = live.remove(index);
+            if let Some(map) = body.as_object_mut() {
+                map.remove(field.name);
+            }
+            if let Ok(mut dropped) = self.dropped.lock() {
+                dropped.push(field.name);
+            }
+        }
+    }
+}
+
+fn refuses(err: &ProviderError, field: &OptionalField) -> bool {
+    match err {
+        ProviderError::Http {
+            status: 400 | 422,
+            body,
+        } => field.rejected_when.iter().any(|word| body.contains(word)),
+        _ => false,
+    }
 }
 
 /// MiniMax reports application-level failures inside an HTTP 200 body.
@@ -480,6 +571,71 @@ fn strip_fence(raw: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    fn temperature() -> OptionalField {
+        OptionalField {
+            name: "temperature",
+            value: json!(0.3),
+            rejected_when: &["temperature"],
+        }
+    }
+
+    /// A fake endpoint that refuses any body carrying `temperature`, recording every
+    /// body it was sent.
+    async fn refuse_temperature(seen: &Mutex<Vec<Value>>, body: Value) -> Result<String, ProviderError> {
+        let has = body.get("temperature").is_some();
+        seen.lock().unwrap().push(body);
+        if has {
+            Err(ProviderError::Http {
+                status: 400,
+                body: "invalid_request_error: `temperature` is deprecated for this model.".into(),
+            })
+        } else {
+            Ok("ok".into())
+        }
+    }
+
+    #[tokio::test]
+    async fn drops_a_refused_field_and_remembers() {
+        let policy = FieldPolicy::default();
+        let seen = Mutex::new(Vec::new());
+
+        let first = policy
+            .send(json!({"model": "m"}), vec![temperature()], |b| refuse_temperature(&seen, b))
+            .await;
+        assert_eq!(first.unwrap(), "ok");
+        assert_eq!(seen.lock().unwrap().len(), 2, "one refusal, one retry");
+
+        seen.lock().unwrap().clear();
+        let second = policy
+            .send(json!({"model": "m"}), vec![temperature()], |b| refuse_temperature(&seen, b))
+            .await;
+        assert_eq!(second.unwrap(), "ok");
+        let bodies = seen.lock().unwrap();
+        assert_eq!(bodies.len(), 1, "no doomed first attempt once learned");
+        assert!(bodies[0].get("temperature").is_none());
+    }
+
+    #[tokio::test]
+    async fn keeps_the_field_on_an_unrelated_error() {
+        let policy = FieldPolicy::default();
+        let calls = Mutex::new(0);
+        let result = policy
+            .send(json!({"model": "m"}), vec![temperature()], |_b| {
+                *calls.lock().unwrap() += 1;
+                async {
+                    Err::<String, _>(ProviderError::Http {
+                        status: 400,
+                        body: "invalid_request_error: model: not found".into(),
+                    })
+                }
+            })
+            .await;
+        assert!(matches!(result, Err(ProviderError::Http { status: 400, .. })));
+        assert_eq!(*calls.lock().unwrap(), 1);
+        assert!(!policy.is_dropped("temperature"));
+    }
 
     #[test]
     fn parses_a_clean_reply() {
